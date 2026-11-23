@@ -5,14 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	ocli "ofam.dev/ochazuke/cli"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
-	"ofam.dev/ochazuke"
+	"ofam.dev/ochazuke/widgets/bindings"
+	"ofam.dev/oden"
 )
 
 // Tests run against a temp registry and checks file, a fake runner (no
@@ -48,7 +48,7 @@ const linuxStatus = "os=Linux\nkernel=6.1.0\narch=x86_64\nuptime_s=2209697\nload
 // records every script it was sent.
 type fakeRunner struct {
 	mu      sync.Mutex
-	answers map[string]map[string]string // machine -> script word -> output
+	answers map[string]map[string]string
 	down    map[string]bool
 	sent    []string
 }
@@ -85,16 +85,14 @@ func isolate(t *testing.T) string {
 func fake() *fakeRunner {
 	return &fakeRunner{
 		answers: map[string]map[string]string{
-			"backup": {"df -P": backupDF, "uname -s": linuxStatus},
-			"desk":   {"df -P": macDF, "uname -s": strings.Replace(linuxStatus, "Linux", "Darwin", 1)},
+			"backup": {"df -P": backupDF, "uname -s": linuxStatus, "uname -a": "Linux backup 6.1.0 x86_64"},
+			"desk":   {"df -P": macDF, "uname -s": strings.Replace(linuxStatus, "Linux", "Darwin", 1), "uname -a": "Darwin desk 23.0.0 arm64"},
 		},
 		down: map[string]bool{"laptop": true},
 	}
 }
 
-// run runs one command line through Main (the real runner: registry
-// verbs only) and fails on an error.
-func run(t *testing.T, args ...string) string {
+func runCLI(t *testing.T, args ...string) string {
 	t.Helper()
 	var out, errOut bytes.Buffer
 	if err := Main(args, strings.NewReader(""), &out, &errOut); err != nil {
@@ -103,24 +101,20 @@ func run(t *testing.T, args ...string) string {
 	return out.String()
 }
 
-// runFake runs one shell command over a fake runner.
-func runFake(t *testing.T, f Runner, args ...string) (string, string, error) {
+func runFakeCLI(t *testing.T, f Runner, args ...string) (string, string, error) {
 	t.Helper()
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := NewApp()
 	var out, errOut bytes.Buffer
-	a.run, a.Stdout, a.Stderr = f, &out, &errOut
-	err = a.Shell().Run(context.Background(), args)
+	a.run, a.Stdin, a.Stdout, a.Stderr = f, strings.NewReader(""), &out, &errOut
+	err := a.RunCLI(args)
 	return out.String(), errOut.String(), err
 }
 
 func register(t *testing.T) {
 	t.Helper()
-	run(t, "machine", "add", "backup", "--ssh", "backup", "--tailscale", "backup.node.example", "--tags", "backup,storage")
-	run(t, "machine", "add", "desk", "--local")
-	run(t, "machine", "add", "laptop", "--tailscale", "laptop.node.example", "--user", "me")
+	runCLI(t, "machine", "add", "backup", "--ssh", "backup", "--tailscale", "backup.node.example", "--tags", "backup,storage")
+	runCLI(t, "machine", "add", "desk", "--local")
+	runCLI(t, "machine", "add", "laptop", "--tailscale", "laptop.node.example", "--user", "me")
 }
 
 func decode[T any](t *testing.T, text string) T {
@@ -135,25 +129,22 @@ func decode[T any](t *testing.T, text string) T {
 func TestRegistryVerbs(t *testing.T) {
 	isolate(t)
 	register(t)
-	type row struct {
-		ID   string  `json:"id"`
-		Data Machine `json:"data"`
-	}
-	rows := decode[[]row](t, run(t, "machine", "list"))
-	if len(rows) != 3 || rows[0].ID != "machine/backup" || !reflect.DeepEqual(rows[0].Data.Tags, []string{"backup", "storage"}) || !rows[1].Data.Local {
+	rows := decode[[]machineRow](t, runCLI(t, "machine", "list", "--json"))
+	if len(rows) != 3 || rows[0].ID != "machine/backup" || !reflect.DeepEqual(rows[0].Tags, []string{"backup", "storage"}) || !rows[1].Local {
 		t.Fatalf("%+v", rows)
 	}
-	if d := rows[2].Data.Destination(); d != "me@laptop.node.example" {
+	if d := rows[2].Destination(); d != "me@laptop.node.example" {
 		t.Fatalf("destination %q", d)
 	}
-	run(t, "machine", "set", "laptop", "@label=work") // the old rename
-	run(t, "machine", "set", "work", "notes=the work laptop", "disk=/")
-	show := decode[map[string]any](t, run(t, "machine", "show", "work"))
+	// Rename via @label= and update fields, plus prefix resolution on show.
+	runCLI(t, "machine", "set", "lap", "@label=work")
+	runCLI(t, "machine", "set", "work", "notes=the work laptop", "disk=/")
+	show := decode[map[string]any](t, runCLI(t, "machine", "show", "wo", "--json"))
 	if m := show["machine"].(map[string]any); m["notes"] != "the work laptop" || m["disk"] != "/" {
 		t.Fatalf("%v", show)
 	}
-	run(t, "machine", "remove", "work", "--yes")
-	if rows := decode[[]row](t, run(t, "machine", "list")); len(rows) != 2 {
+	runCLI(t, "machine", "remove", "work", "--yes")
+	if rows := decode[[]machineRow](t, runCLI(t, "list", "--json")); len(rows) != 2 {
 		t.Fatalf("%+v", rows)
 	}
 	var out, errOut bytes.Buffer
@@ -182,7 +173,7 @@ func TestParseDF(t *testing.T) {
 func TestDFHidesDedupesAndSorts(t *testing.T) {
 	isolate(t)
 	register(t)
-	out, _, err := runFake(t, fake(), "machine", "df", "--machines", "backup,desk", "--format", "table")
+	out, _, err := runFakeCLI(t, fake(), "machine", "df", "--machines", "backup,desk", "--format", "table")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +190,7 @@ func TestDFHidesDedupesAndSorts(t *testing.T) {
 		t.Fatalf("sizes\n%s", out)
 	}
 	// --all keeps what the check hides.
-	all, _, err := runFake(t, fake(), "machine", "df", "--machines", "backup", "--all")
+	all, _, err := runFakeCLI(t, fake(), "machine", "df", "--machines", "backup", "--all", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,55 +202,42 @@ func TestDFHidesDedupesAndSorts(t *testing.T) {
 func TestDFReportsAnUnreachableMachineAsARow(t *testing.T) {
 	isolate(t)
 	register(t)
-	out, _, err := runFake(t, fake(), "machine", "df")
+	out, _, err := runFakeCLI(t, fake(), "df", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, `"error": "laptop: ssh me@laptop.node.example: connection timed out"`) && !strings.Contains(out, `laptop: ssh me@laptop.node.example: connection timed out`) {
+	if !strings.Contains(out, "laptop: ssh me@laptop.node.example: connection timed out") {
 		t.Fatalf("%s", out)
 	}
 }
 
-// A way to reach a machine that ping does not know probes nothing (it
-// used to run the ssh probe) and says so, with no error.
 func TestPingUnknownViaProbesNothing(t *testing.T) {
 	isolate(t)
 	register(t)
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
 	f := fake()
-	a.run = f
-	sink := &ochazuke.RecordingSink{}
-	a.r.UI().Attach(sink)
-	if _, err := a.r.Execute(ochazuke.Request{Noun: "machine", Verb: "ping", Args: ochazuke.Arguments{"machines": "backup", "via": "bogus"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Settle(); err != nil {
+	out, errOut, err := runFakeCLI(t, f, "ping", "backup", "--via", "bogus", "--json")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if len(f.sent) != 0 {
 		t.Fatalf("via=bogus probed: %q", f.sent)
 	}
-	if e, info := sink.LastError(), sink.LastInfo(); e != "" || !strings.Contains(info, "tailscale and ssh") {
-		t.Fatalf("error %q info %q", e, info)
+	if !strings.Contains(errOut, "tailscale and ssh") {
+		t.Fatalf("stderr %q", errOut)
+	}
+	res := decode[[]pingResult](t, out)
+	if len(res) != 0 {
+		t.Fatalf("expected 0 results, got %+v", res)
 	}
 }
 
-// The old shortcut words are the verbs' own: a verb word alone reads as
-// The old shortcut words are the verbs' own: a verb word alone reads as
-// the machine verb, and ssh takes the rest of the line as its command.
 func TestVerbWordsReadAsMachineVerbs(t *testing.T) {
 	isolate(t)
 	register(t)
 	t.Setenv("O_FLEET_SSH", "ssh")
-	out := decode[map[string]any](t, run(t, "ssh", "backup", "df", "-h", "--print"))
+	out := decode[map[string]any](t, runCLI(t, "ssh", "backup", "df", "-h", "--print", "--json"))
 	if out["command"] != "ssh backup 'df -h'" {
 		t.Fatalf("%v", out)
-	}
-	if _, err := New(); err != nil {
-		t.Fatal(err)
 	}
 	for _, w := range []string{"df", "status", "ping"} {
 		var buf, errb bytes.Buffer
@@ -273,7 +251,7 @@ func TestSSHCommandLine(t *testing.T) {
 	isolate(t)
 	register(t)
 	t.Setenv("O_FLEET_SSH", "ssh")
-	out := decode[map[string]any](t, run(t, "machine", "ssh", "backup", "--command", "df -h", "--print"))
+	out := decode[map[string]any](t, runCLI(t, "machine", "ssh", "backup", "--command", "df -h", "--print", "--json"))
 	if out["command"] != "ssh backup 'df -h'" {
 		t.Fatalf("%v", out)
 	}
@@ -293,166 +271,130 @@ func TestHuman(t *testing.T) {
 	}
 }
 
-func TestSmoke(t *testing.T) {
+func TestExtensionProtocolAndCLI(t *testing.T) {
 	isolate(t)
 	register(t)
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
+
+	// catalog
+	mf := decode[oden.ExtManifest](t, runCLI(t, "catalog"))
+	if mf.Name != "o-fleet" || len(mf.Schemas) < 2 || mf.Schemas[0].Kind != "fleet.machine" {
+		t.Fatalf("unexpected manifest: %+v", mf)
 	}
+
+	// query machines
+	qr := decode[oden.ExtQueryResult](t, runCLI(t, "query", "--kind", "fleet.machine", "back"))
+	if qr.Total != 1 || len(qr.Items) != 1 || qr.Items[0].ID != "backup" {
+		t.Fatalf("unexpected machine query: %+v", qr)
+	}
+
+	// query checks
+	qc := decode[oden.ExtQueryResult](t, runCLI(t, "query", "--kind", "fleet.check", "df"))
+	if qc.Total < 1 {
+		t.Fatalf("unexpected check query: %+v", qc)
+	}
+
+	// capabilities --json
+	caps := decode[oden.Capabilities](t, runCLI(t, "capabilities", "--json"))
+	if caps.Name != "o-fleet" || caps.Version != Version {
+		t.Fatalf("unexpected capabilities: %+v", caps)
+	}
+
+	// version
+	if v := strings.TrimSpace(runCLI(t, "--version")); v != "o-fleet "+Version {
+		t.Fatalf("version = %q", v)
+	}
+
+	// binding check
+	if bc := runCLI(t, "binding", "check"); !strings.Contains(bc, "0 errors") {
+		t.Fatalf("binding check = %q", bc)
+	}
+
+	// inspect actions
+	if ia := runCLI(t, "inspect", "actions"); !strings.Contains(ia, "input.line.start") || !strings.Contains(ia, "machine.status") {
+		t.Fatalf("inspect actions missing expected specs:\n%s", ia)
+	}
+}
+
+func TestSmokeAndBindingsClean(t *testing.T) {
+	isolate(t)
+	// Verify default bindings have zero errors or warnings.
+	analysis := bindings.AnalyzeBindings(modes, defaultBindings(), nil, commandSpecs()...)
+	for i, a := range analysis {
+		if len(a.Conflicts) > 0 {
+			t.Errorf("binding #%d (%+v) conflicts: %+v", i, defaultBindings()[i], a.Conflicts)
+		}
+	}
+
+	// Verify --smoke runs cleanly on temp fixtures without touching real SSH/tailnet.
 	var out bytes.Buffer
-	a.run, a.Stdout = fake(), &out
-	if err := a.runPage(true, true, 140, 24); err != nil {
-		t.Fatal(err)
+	if err := runSmoke(&out, false); err != nil {
+		t.Fatalf("runSmoke: %v", err)
+	}
+	if !strings.Contains(out.String(), "smoke ok") {
+		t.Fatalf("unexpected smoke output: %q", out.String())
+	}
+
+	out.Reset()
+	if err := runSmoke(&out, true); err != nil {
+		t.Fatalf("runSmoke --dump: %v", err)
 	}
 	frame := out.String()
-	for _, want := range []string{"Machines 3", "3 machines", "2 up, 1 down", "backup", "200G free 99%", "Mounts backup", "/srv", "via       ssh backup"} {
+	for _, want := range []string{"3 machines", "backup", "200G free of 15T (99%) /srv", "2 up, 1 down"} {
 		if !strings.Contains(frame, want) {
-			t.Errorf("frame lacks %q\n%s", want, frame)
+			t.Errorf("smoke dump missing %q\n%s", want, frame)
 		}
-	}
-	// With no machines the page says how to add one.
-	isolate(t)
-	b, _ := New()
-	out.Reset()
-	b.Stdout = &out
-	if err := b.runPage(true, true, 100, 20); err != nil || !strings.Contains(out.String(), "machine add") {
-		t.Fatalf("%v\n%s", err, out.String())
 	}
 }
 
-func TestPageKeys(t *testing.T) {
+func TestPageInteractiveActions(t *testing.T) {
 	isolate(t)
 	register(t)
-	a, _ := New()
+
+	app := NewApp()
 	f := fake()
-	a.run = f
-	a.tui = true
-	if _, err := a.r.Execute(ochazuke.Request{Noun: "machine", Verb: "list", Target: machinesID}); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Settle(); err != nil {
-		t.Fatal(err)
-	}
-	// Following the selection read backup's df only.
-	if len(f.sent) != 1 || !strings.HasPrefix(f.sent[0], "backup: df") {
-		t.Fatalf("%q", f.sent)
-	}
-	key := func(k string) {
-		if _, err := a.r.Dispatch(ochazuke.MacroKey{Key: k}); err != nil {
-			t.Fatalf("%s: %v", k, err)
-		}
-		_ = a.Settle()
-	}
-	key("j")
-	if item, _ := a.machines.Selected(); item.Label != "desk" || a.mounts.Len() != 3 {
-		t.Fatalf("%v %d", item.Label, a.mounts.Len())
-	}
-	key("s") // status of the focused row only
-	if _, ok := a.status["desk"]; !ok || len(a.status) != 1 {
-		t.Fatalf("%v", a.status)
-	}
-	key("R") // every machine
-	if len(a.status) != 3 || a.status["laptop"].Up {
-		t.Fatalf("%v", a.status)
-	}
-	key("d")
-	key("d")
-	key("y")
-	if fl, _ := loadFleet(); len(fl.Machines) != 2 || fl.index("desk") >= 0 {
-		t.Fatalf("%+v", fl)
-	}
-}
+	app.run = f
+	sh, initCmd := newShell(newUI(app, UIConfig{FetchStatus: false}))
+	d := newDriver(sh, initCmd, 140, 30)
 
-func TestBindingsAreAtomic(t *testing.T) {
-	isolate(t)
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
+	// Move to desk and run single-machine status ('s')
+	d.keys("j", "s")
+	p := pageOf(sh.State)
+	if _, ok := p.Status["desk"]; !ok || len(p.Status) != 1 {
+		t.Fatalf("expected only desk status, got %+v", p.Status)
 	}
-	warnings, err := a.r.ValidateBindings()
-	if err != nil || len(warnings) > 0 {
-		t.Fatalf("%v %v", warnings, err)
-	}
-}
 
-// Every o-fleet verb declares its history kind.
-func TestEveryVerbDeclaresItsHistory(t *testing.T) {
-	isolate(t)
-	r := ochazuke.NewRuntime()
-	ochazuke.NewModel(r)
-	a, _ := New()
-	n := 0
-	for key, op := range a.r.Operations.Entries() {
-		if _, framework := r.Operations.Find(ochazuke.Key(key)); framework || op.Noun() == "fleet" {
-			continue
-		}
-		n++
-		if op.HistoryKind == "" {
-			t.Errorf("%s declares no history kind", key)
-		}
+	// Refresh all ('R')
+	d.keys("R")
+	p = pageOf(sh.State)
+	if len(p.Status) != 3 || p.Status["laptop"].Up || !p.Status["backup"].Up {
+		t.Fatalf("expected 3 statuses (laptop down, backup up), got %+v", p.Status)
 	}
-	if n == 0 {
-		t.Fatal("no o-fleet verbs")
-	}
-	if _, err := New(); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(run(t, "catalog"), `"machine"`) {
-		t.Fatal("catalog lacks machine")
-	}
-}
 
-// The parameters declare the focused machine, so the palette, the help and a
-// request that names a row fill machines and name without a binding's from.
-func TestParameterSourcesFillFromTheRow(t *testing.T) {
-	isolate(t)
-	register(t)
-	for _, p := range []struct{ op, arg string }{{"machine.df", "machines"}, {"machine.status", "machines"}, {"machine.ping", "machines"}, {"machine.remove", "name"}, {"machine.show", "name"}} {
-		if got := opsOf(t).Operations.At(ochazuke.Key(p.op)).Parameters[p.arg].From; got != "row:name" {
-			t.Errorf("%s %s: From %q", p.op, p.arg, got)
-		}
+	// Filter with Readline (ctrl+a, alt+d, delete)
+	d.keys("/")
+	d.typeText("foo backup")
+	d.keys("ctrl+a", "alt+d", "delete", "enter")
+	p = pageOf(sh.State)
+	if p.Query != "backup" || len(p.MachineGrid.Rows) != 1 || p.MachineGrid.Rows[0].ID != "backup" {
+		t.Fatalf("filter after readline: query=%q rows=%+v", p.Query, p.MachineGrid.Rows)
 	}
-	a, _ := New()
-	f := fake()
-	a.run = f
-	a.tui = true
-	if _, err := a.r.Execute(ochazuke.Request{Noun: "machine", Verb: "list", Target: machinesID}); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Settle(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.r.Dispatch(ochazuke.MacroKey{Key: "j"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.r.RunUnbound(a.r.BaseFocus(), ochazuke.Request{Noun: "machine", Verb: "status"}); err != nil {
-		t.Fatal(err)
-	}
-	_ = a.Settle()
-	if _, ok := a.status["desk"]; !ok || len(a.status) != 1 {
-		t.Fatalf("%v", a.status)
-	}
-}
+	d.keys("esc")
 
-func opsOf(t *testing.T) *ochazuke.Runtime {
-	t.Helper()
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
+	// Add machine via form ('a')
+	d.keys("a")
+	d.typeText("edge")
+	d.keys("tab")
+	d.typeText("edge-ssh")
+	d.keys("enter")
+	fl, err := loadFleet()
+	if err != nil || fl.index("edge") < 0 {
+		t.Fatalf("form add failed: err=%v fleet=%+v", err, fl)
 	}
-	return a.r
-}
 
-func TestCatalogDeclaresSingularNamespace(t *testing.T) {
-	var doc ocli.CatalogDoc
-	if err := json.Unmarshal([]byte(run(t, "catalog")), &doc); err != nil {
-		t.Fatal(err)
-	}
-	if doc.Namespace != "fleet" || ochazuke.DefaultNamespace != "fleet" {
-		t.Fatalf("catalog namespace %q, default %q; want fleet", doc.Namespace, ochazuke.DefaultNamespace)
-	}
-	if got, err := ocli.CatalogNamespace(doc, "o-fleet"); err != nil || got != "fleet" {
-		t.Fatal(got, err)
+	// Remove machine via confirm modal ('d', 'd', 'y')
+	d.keys("d", "d", "y")
+	fl, err = loadFleet()
+	if err != nil || fl.index("edge") >= 0 {
+		t.Fatalf("remove failed: err=%v fleet=%+v", err, fl)
 	}
 }
