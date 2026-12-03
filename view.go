@@ -449,7 +449,7 @@ func (u *UI) modalView(_ core.State, f core.Frame) ui.ViewNode {
 func keysByCommand(u *UI, mode string) map[string][]string {
 	out := map[string][]string{}
 	for _, bd := range u.Bindings {
-		if bd.Mode != mode || bd.Hidden || bd.Unbind || len(bd.Keys) == 0 {
+		if bd.Mode != mode || bd.Unbind || len(bd.Keys) == 0 {
 			continue
 		}
 		k := strings.Join(bd.Keys, " ")
