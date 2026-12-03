@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Deps: ochazuke v1.31.0 and oden v1.1.0 (from v1.0.0). The help key listing no longer reads `Binding.Hidden` (removed in ochazuke v1.26). New `TestHelpWindowMoves` opens `?` and checks `j` and `G` scroll it.
+- Fixed: `Version` is a `var` set by `-ldflags "-X main.Version=..."`, defaulting to the build's module version or VCS revision, not the constant `0.2.0`.
+
 ## v0.4.0
 
 - Changed: requires ochazuke v0.133.0 and oden v0.5.1. The lexicon word list is merged with ochazuke's; the verb-count assertion is gone (the standard noun scaffold verbs, show, duplicate, history, yank, archive, watch, grow with the library). The machine noun already had the scaffold (dynamic list, show, edit, set, duplicate, delete; archive is unavailable: no archive prop). A direct run from a pane records its pane and session through the library's `MTM_*` actor reading; o-fleet reads no environment of its own.

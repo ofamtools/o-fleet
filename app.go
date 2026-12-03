@@ -12,9 +12,6 @@ import (
 	"ofam.dev/oden"
 )
 
-// Version is the application and catalog version.
-const Version = "0.2.0"
-
 // Namespace is the singular namespace o-fleet declares.
 const Namespace = "fleet"
 
